@@ -81,7 +81,7 @@ async def refresh_token(
     redis: RedisClient = Depends(get_redis),
 ):
     """Refresh access token using refresh token."""
-    payload = verify_token(request.refresh_token)
+    payload = verify_token(request.refresh_token, expected_type="refresh")
 
     if payload is None or payload.get("type") != "refresh":
         raise HTTPException(

@@ -2,7 +2,6 @@ import json
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, get_redis
@@ -21,6 +20,19 @@ from app.services.todo_service import (
 router = APIRouter()
 
 CACHE_TTL = 300  # 5 minutes
+LIST_CACHE_VERSION_KEY_PREFIX = "todos:list:version"
+
+
+def _get_list_cache_version_key(user_id: uuid.UUID) -> str:
+    return f"{LIST_CACHE_VERSION_KEY_PREFIX}:{user_id}"
+
+
+def _get_list_cache_key(user_id: uuid.UUID, page: int, size: int, version: int) -> str:
+    return f"todos:list:{user_id}:{page}:{size}:v{version}"
+
+
+async def _invalidate_list_cache(redis: RedisClient, user_id: uuid.UUID) -> None:
+    await redis.incr(_get_list_cache_version_key(user_id))
 
 
 @router.get("", response_model=TodoListResponse)
@@ -34,7 +46,10 @@ async def list_todos(
     """Get paginated list of todos."""
     skip = (page - 1) * size
 
-    cache_key = "todos:list"
+    version_key = _get_list_cache_version_key(current_user.id)
+    cached_version = await redis.get(version_key)
+    cache_version = int(cached_version or 0)
+    cache_key = _get_list_cache_key(current_user.id, page, size, cache_version)
 
     # Try to get from cache
     cached = await redis.get(cache_key)
@@ -46,8 +61,6 @@ async def list_todos(
 
     items = []
     for todo in todos:
-        user_result = await db.execute(select(User).where(User.id == todo.user_id))
-        user = user_result.scalar_one_or_none()
         items.append(
             TodoResponse(
                 id=todo.id,
@@ -57,7 +70,7 @@ async def list_todos(
                 user_id=todo.user_id,
                 created_at=todo.created_at,
                 updated_at=todo.updated_at,
-                user_email=user.email if user else None,
+                user_email=current_user.email,
             )
         )
 
@@ -79,9 +92,11 @@ async def create_new_todo(
     todo_data: TodoCreate,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    redis: RedisClient = Depends(get_redis),
 ):
     """Create a new todo item."""
     todo = await create_todo(db, todo_data, current_user.id)
+    await _invalidate_list_cache(redis, current_user.id)
     return todo
 
 
@@ -93,7 +108,7 @@ async def get_todo(
 ):
     """Get a specific todo by ID."""
     todo = await get_todo_by_id(db, todo_id)
-    if not todo:
+    if not todo or todo.user_id != current_user.id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Todo not found",
@@ -112,24 +127,15 @@ async def update_existing_todo(
 ):
     """Update a todo item."""
     todo = await get_todo_by_id(db, todo_id)
-    if not todo:
+    if not todo or todo.user_id != current_user.id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Todo not found",
         )
 
-    update_data = todo_data.model_dump()
-
-    if todo_data.completed:
-        todo.completed = todo_data.completed
-
-    # Apply other updates
-    if update_data.get("title") is not None:
-        todo.title = update_data["title"]
-    if "description" in update_data:
-        todo.description = update_data["description"]
-
-    updated_todo = await update_todo(db, todo, {})
+    update_data = todo_data.model_dump(exclude_unset=True)
+    updated_todo = await update_todo(db, todo, update_data)
+    await _invalidate_list_cache(redis, current_user.id)
 
     return updated_todo
 
@@ -143,12 +149,13 @@ async def delete_existing_todo(
 ):
     """Delete a todo item."""
     todo = await get_todo_by_id(db, todo_id)
-    if not todo:
+    if not todo or todo.user_id != current_user.id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Todo not found",
         )
 
     await delete_todo(db, todo)
+    await _invalidate_list_cache(redis, current_user.id)
 
     return None
