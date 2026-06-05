@@ -31,10 +31,15 @@ interface UpdateTodoRequest {
   completed?: boolean;
 }
 
+const todosQueryPrefix = ["todos"] as const;
+
+const todosQueryKey = (page: number, size: number) =>
+  [...todosQueryPrefix, page, size] as const;
+
 
 export function useTodos(page: number = 1, size: number = 10000) {
   return useQuery({
-    queryKey: ["todos"],
+    queryKey: todosQueryKey(page, size),
     queryFn: async (): Promise<TodoListResponse> => {
       const response = await api.get("/todos", {
         params: { page, size },
@@ -51,7 +56,7 @@ export function useCreateTodo() {
       return response.data;
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["todos"] });
+      queryClient.invalidateQueries({ queryKey: todosQueryPrefix });
       toast.success("Todo created successfully!");
     },
     onError: () => {
@@ -74,29 +79,37 @@ export function useUpdateTodo() {
       return response.data;
     },
     onMutate: async ({ id, data }) => {
-      // Cancel outgoing queries
-      await queryClient.cancelQueries({ queryKey: ["todos"] });
+      await queryClient.cancelQueries({ queryKey: todosQueryPrefix });
 
-      // Snapshot previous value
-      const previousTodos = queryClient.getQueryData<TodoListResponse>(["todos"]);
+      const previousQueries = queryClient.getQueriesData<TodoListResponse>({
+        queryKey: todosQueryPrefix,
+      });
 
-      // Optimistically update
-      if (previousTodos) {
-        queryClient.setQueryData<TodoListResponse>(["todos"], {
+      previousQueries.forEach(([queryKey, previousTodos]) => {
+        if (!previousTodos) {
+          return;
+        }
+
+        queryClient.setQueryData<TodoListResponse>(queryKey, {
           ...previousTodos,
           items: previousTodos.items.map((todo) =>
             todo.id === id ? { ...todo, ...data } : todo
           ),
         });
-      }
+      });
 
-      return { previousTodos };
+      return { previousQueries };
     },
-    onError: () => {
+    onError: (_error, _variables, context) => {
+      if (context?.previousQueries) {
+        context.previousQueries.forEach(([queryKey, previousTodos]) => {
+          queryClient.setQueryData(queryKey, previousTodos);
+        });
+      }
       toast.error("Failed to update todo");
     },
     onSettled: () => {
-      queryClient.invalidateQueries({ queryKey: ["todos"] });
+      queryClient.invalidateQueries({ queryKey: todosQueryPrefix });
     },
   });
 }
@@ -107,7 +120,7 @@ export function useDeleteTodo() {
       await api.delete(`/todos/${id}`);
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["todos"] });
+      queryClient.invalidateQueries({ queryKey: todosQueryPrefix });
       toast.success("Todo deleted successfully!");
     },
     onError: () => {
